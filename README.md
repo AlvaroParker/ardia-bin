@@ -9,7 +9,7 @@ pacman replaces one with the other.
 ## Install
 
 ```bash
-yay -S unofficial-ardia-bin   # once it is on the AUR
+paru -S unofficial-ardia-bin   # or yay, or any other AUR helper
 ```
 
 Or from this repository:
@@ -31,6 +31,7 @@ Update through pacman or your AUR helper instead.
 | `scripts/test-package.sh` | Builds, installs and checks the package in an Arch container |
 | `scripts/publish.sh` | Pushes `aur/` to the AUR |
 | `keys/` | Ardia's release signing key and the AUR's SSH host keys |
+| `upstream/PKGBUILD` | Ardia's own PKGBUILD, as last compared with ours |
 | `.github/workflows/aur.yml` | Runs the scripts above |
 
 ## How updates work
@@ -39,9 +40,11 @@ The [workflow](.github/workflows/aur.yml) looks for a new Ardia release every th
 repository about another's releases, so it has to poll. When there is a new version:
 
 1. **prepare** downloads the release's update manifest, verifies its Ed25519 signature, and takes the checksum from it.
+   It also compares the PKGBUILD that Ardia ships in the release with `upstream/PKGBUILD`, and stops if they differ.
 2. **test** builds and installs the package in a clean container. It fails on missing dependencies, unexpected setuid
    files, or a polkit policy that lets Ardia run something as root.
-3. **publish** pushes to the AUR, then commits the new version to `main`.
+3. **publish** checks that the files are still the ones prepare wrote, pushes them to the AUR, then commits the new
+   version to `main`.
 
 Only the publish job can read the AUR key, and it runs no upstream code. If a step fails, `main` keeps the old version
 and the next run tries again.
@@ -98,6 +101,14 @@ publishes it. Don't edit the AUR repository directly, because the next update ov
 docker run --rm -v "$PWD:/repo:ro" archlinux:base-devel /repo/scripts/test-package.sh
 ```
 
+**Ardia changed its own PKGBUILD.** The workflow stops and its log shows the difference. A new dependency or install
+step there usually belongs in `aur/PKGBUILD` too. Record the new recipe, make your changes, test, and push to `main`:
+
+```bash
+scripts/update.sh --accept-recipe 0.2.50   # the version that failed
+# edit aur/PKGBUILD if needed, then regenerate .SRCINFO and test as above
+```
+
 **A release has no signed manifest.** Ardia ships a release unsigned when its signing step fails, and the workflow then
 stops. Check the tarball yourself, set `pkgver` and `pkgrel`, run `updpkgsums` in `aur/`, and continue as above.
 
@@ -114,3 +125,9 @@ that with the project before replacing `keys/ardia-linux-update.pem`.
 Watch the comments and out-of-date flags on the AUR page. The AUR
 [requires](https://wiki.archlinux.org/title/AUR_submission_guidelines#Maintaining_packages) a maintainer to look after
 automated packages.
+
+## License
+
+The scripts and the package recipe are under the [0BSD license](LICENSE). `upstream/PKGBUILD` and
+`keys/ardia-linux-update.pem` come from [Ardia](https://github.com/ardia-browser/ardia), whose own source files are
+under Apache-2.0. Ardia itself is GPL-3.0.
