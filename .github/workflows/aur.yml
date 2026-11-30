@@ -1,0 +1,148 @@
+name: AUR
+
+on:
+  # GitHub can't notify this repository about releases of another one, so poll.
+  schedule:
+    - cron: '23 */3 * * *'
+  # Checks for a release now, then tests and publishes even if there is none.
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['aur/**', 'keys/**', 'scripts/**', '.github/workflows/aur.yml']
+  pull_request:
+    paths: ['aur/**', 'keys/**', 'scripts/**', '.github/workflows/aur.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/*.sh
+      - name: Look for a new Ardia release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          current=$(sed -n 's/^pkgver=//p' aur/PKGBUILD)
+          version=$current
+          # Pushes and pull requests test the version they contain.
+          if [[ "$EVENT" == schedule || "$EVENT" == workflow_dispatch ]]; then
+            latest=$(scripts/latest-release.sh)
+            # A release that upstream withdrew must not cause a downgrade.
+            version=$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n 1)
+          fi
+          needed=true
+          if [[ "$EVENT" == schedule && "$version" == "$current" ]]; then
+            needed=false
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "needed=$needed" >>"$GITHUB_OUTPUT"
+          echo "Packaged: $current. Target: $version. Needed: $needed." | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Writes the files to publish. No upstream code runs here, so the test job
+  # can't alter what gets published.
+  prepare:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update the PKGBUILD
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          useradd --create-home builder
+          chown -R builder: aur
+          runuser -u builder -- scripts/update.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aur
+          path: aur/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  # Runs upstream's installer and browser, so it gets no secrets.
+  test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aur
+          path: aur/
+      - run: scripts/test-package.sh
+
+  publish:
+    needs: [check, test]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: aur
+    concurrency: aur-publish
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Stop if the package changed on main since this run started
+        run: |
+          git fetch -q origin main
+          if ! git diff --quiet HEAD origin/main -- aur; then
+            echo "::error::aur/ changed on main during this run. The newer commit's own run publishes it."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: aur
+          path: aur/
+      # Publish before committing. If the AUR is down, main keeps the old version
+      # and the next scheduled run tries again.
+      - name: Push to the AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_GIT_NAME: ${{ vars.AUR_GIT_NAME }}
+          AUR_GIT_EMAIL: ${{ vars.AUR_GIT_EMAIL }}
+        run: |
+          if [[ -z "$AUR_SSH_PRIVATE_KEY" ]]; then
+            echo "::warning::AUR_SSH_PRIVATE_KEY is not set, so nothing was pushed to the AUR. See the README."
+            exit 0
+          fi
+          scripts/publish.sh
+      - name: Commit the new version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          git add aur
+          if git diff --cached --quiet; then
+            echo "main already has $VERSION"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "chore: update to Ardia $VERSION"
+          git pull --rebase origin main
+          git push origin HEAD:main
