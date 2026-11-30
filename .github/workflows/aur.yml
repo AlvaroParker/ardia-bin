@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['aur/**', 'keys/**', 'scripts/**', '.github/workflows/aur.yml']
+    paths: ['aur/**', 'keys/**', 'scripts/**', 'upstream/**', '.github/workflows/aur.yml']
   pull_request:
-    paths: ['aur/**', 'keys/**', 'scripts/**', '.github/workflows/aur.yml']
+    paths: ['aur/**', 'keys/**', 'scripts/**', 'upstream/**', '.github/workflows/aur.yml']
 
 permissions:
   contents: read
@@ -53,14 +53,17 @@ jobs:
           echo "needed=$needed" >>"$GITHUB_OUTPUT"
           echo "Packaged: $current. Target: $version. Needed: $needed." | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # Writes the files to publish. No upstream code runs here, so the test job
-  # can't alter what gets published.
+  # Writes the files to publish. No upstream code runs here. The publish job
+  # checks the files against the checksum recorded here, so the test job can't
+  # alter what gets published.
   prepare:
     needs: check
     if: needs.check.outputs.needed == 'true'
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     timeout-minutes: 10
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,6 +75,12 @@ jobs:
           useradd --create-home builder
           chown -R builder: aur
           runuser -u builder -- scripts/update.sh "$VERSION"
+      - name: Record a checksum of the files to publish
+        id: digest
+        working-directory: aur
+        run: |
+          digest=$(sha256sum PKGBUILD .SRCINFO LICENSE | sha256sum | cut -d' ' -f1)
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: aur
@@ -96,7 +105,7 @@ jobs:
       - run: scripts/test-package.sh
 
   publish:
-    needs: [check, test]
+    needs: [check, prepare, test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: aur
@@ -119,6 +128,16 @@ jobs:
         with:
           name: aur
           path: aur/
+      - name: Check that the files are the ones the prepare job wrote
+        working-directory: aur
+        env:
+          EXPECTED: ${{ needs.prepare.outputs.digest }}
+        run: |
+          actual=$(sha256sum PKGBUILD .SRCINFO LICENSE | sha256sum | cut -d' ' -f1)
+          if [[ -z "$EXPECTED" || "$actual" != "$EXPECTED" ]]; then
+            echo "::error::The files to publish changed after the prepare job wrote them."
+            exit 1
+          fi
       # Publish before committing. If the AUR is down, main keeps the old version
       # and the next scheduled run tries again.
       - name: Push to the AUR
@@ -136,7 +155,7 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          git add aur
+          git add aur/PKGBUILD aur/.SRCINFO aur/LICENSE
           if git diff --cached --quiet; then
             echo "main already has $VERSION"
             exit 0
