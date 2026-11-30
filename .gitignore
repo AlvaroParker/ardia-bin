@@ -1,0 +1,9 @@
+# makepkg output
+/aur/src/
+/aur/pkg/
+/aur/*.tar.xz
+/aur/*.pkg.tar.*
+/aur/*.log
+
+# Never commit the AUR deploy key
+/aur_ed25519*
