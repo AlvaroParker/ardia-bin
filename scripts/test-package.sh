@@ -70,6 +70,8 @@ if grep -q 'policykit.exec.path' "$policy"; then
   die "the polkit policy still lets a helper run as root"
 fi
 
+[[ "$(< /usr/lib/ardia/package-manager)" == pacman ]] ||
+  die "Ardia's package-manager file must identify pacman"
 [[ "$(runuser -u builder -- /usr/lib/ardia/ardia-update kind)" == managed ]] ||
   die "Ardia doesn't see that pacman manages it, so it may try to update itself"
 runuser -u builder -- ardia --version
